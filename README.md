@@ -1,3 +1,19 @@
+> ## 🌾 This is SkyforgeLab's fork of Community Shaders, for the Vindgardr mod
+>
+> This repository is a fork of the upstream [Community Shaders](https://github.com/doodlum/skyrim-community-shaders) project
+> (all badges/links below point to the original), maintained by SkyforgeLab as the required published source (GPLv3) for the
+> **[Vindgardr - An ambient grass replacer](https://www.nexusmods.com/skyrimspecialedition)** Nexus mod.
+>
+> **What SkyforgeLab added on top of upstream Community Shaders:**
+> - **Wind Field** — per-texel gust simulation, real Verlet-integrated blade-chain physics, traveling wind waves with
+>   regional variation, named weather-linked wind states, and gust-synced positional audio.
+> - **Fireflies** — grass-anchored night-time particle swarms.
+> - **Pine Needles** — real sprite-textured procedural needle scatter under trees.
+> - **Pollen** — day/night-density GPU particle drift.
+>
+> All credit for the underlying framework, and everything below this notice, goes to the Community Shaders team. This
+> fork does not claim authorship of Community Shaders itself — see the original project at the link above.
+
 [![Latest Release](https://img.shields.io/github/v/release/doodlum/skyrim-community-shaders)](https://github.com/doodlum/skyrim-community-shaders/releases)
 [![License](https://img.shields.io/github/license/doodlum/skyrim-community-shaders)](./LICENSE)
 [![Last Commit](https://img.shields.io/github/last-commit/doodlum/skyrim-community-shaders)](https://github.com/doodlum/skyrim-community-shaders/commits)
