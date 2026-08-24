@@ -19,6 +19,9 @@
 #include "Features/LightLimitFix.h"
 #include "Features/LinearLighting.h"
 #include "Features/PerformanceOverlay.h"
+#include "Features/PineNeedles.h"
+#include "Features/Fireflies.h"
+#include "Features/Pollen.h"
 #include "Features/RemoteControl.h"
 #include "Features/RenderDoc.h"
 #include "Features/ScreenSpaceGI.h"
@@ -37,6 +40,7 @@
 #include "Features/VolumetricLighting.h"
 #include "Features/VolumetricShadows.h"
 #include "Features/WaterEffects.h"
+#include "Features/WindField.h"
 #include "Features/CSEditor.h"
 #include "Features/WetnessEffects.h"
 #include "Menu.h"
@@ -84,6 +88,10 @@ namespace globals
 		UnifiedWater unifiedWater{};
 		VolumetricLighting volumetricLighting{};
 		WaterEffects waterEffects{};
+		WindField windField{};
+		PineNeedles pineNeedles{};
+		Fireflies fireflies{};
+		Pollen pollen{};
 		PerformanceOverlay performanceOverlay{};
 		WetnessEffects wetnessEffects{};
 		ExtendedTranslucency extendedTranslucency{};

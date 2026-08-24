@@ -9,6 +9,9 @@
 #include "Features/DynamicCubemaps.h"
 #include "Features/Effects11.h"
 #include "Features/IBL.h"
+#include "Features/PineNeedles.h"
+#include "Features/Fireflies.h"
+#include "Features/Pollen.h"
 #include "Features/ScreenSpaceGI.h"
 #include "Features/Skylighting.h"
 #include "Features/SubsurfaceScattering.h"
@@ -404,6 +407,15 @@ void Deferred::DeferredPasses()
 
 	if (globals::features::effects11.loaded)
 		globals::features::effects11.DrawVolumetricRays();
+
+	if (globals::features::pineNeedles.loaded)
+		globals::features::pineNeedles.Draw();
+
+	if (globals::features::fireflies.loaded)
+		globals::features::fireflies.Draw();
+
+	if (globals::features::pollen.loaded)
+		globals::features::pollen.Draw();
 }
 
 void Deferred::EndDeferred()

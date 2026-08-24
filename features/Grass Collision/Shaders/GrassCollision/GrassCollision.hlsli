@@ -158,8 +158,12 @@ namespace GrassCollision
 			// Scale grass by wind amount (detect rocks and bottom of some grass)
 			float alpha = saturate(input.Color.w * 10.0);
 
-			displacement = collision * alpha * nearFactor * 0.75;
-			previousDisplacement = previousCollision * alpha * nearFactor * 0.75;
+			// Overall displacement strength -- was 0.75, bumped up since the effect read as barely
+			// noticeable at that scale. Purely an output multiplier, doesn't change anything about
+			// *where*/*when* collision applies, just how far grass gets pushed once it does.
+			const float kCollisionStrength = 2.5;
+			displacement = collision * alpha * nearFactor * kCollisionStrength;
+			previousDisplacement = previousCollision * alpha * nearFactor * kCollisionStrength;
 		} else {
 			displacement = 0.0;
 			previousDisplacement = 0.0;

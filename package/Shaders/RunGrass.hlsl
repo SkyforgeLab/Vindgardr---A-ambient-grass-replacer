@@ -92,6 +92,10 @@ cbuffer PerGeometry : register(
 #		include "GrassCollision\\GrassCollision.hlsli"
 #	endif  // GRASS_COLLISION
 
+#	ifdef WIND_FIELD
+#		include "WindField\\WindField.hlsli"
+#	endif  // WIND_FIELD
+
 cbuffer cb7 : register(b7)
 {
 	float4 cb7[1];
@@ -105,17 +109,174 @@ cbuffer cb8 : register(b8)
 // Calculate wind displacement for a grass vertex
 float3 CalculateWindDisplacement(VS_INPUT input, float windTimer)
 {
-	float windAngle = 0.4 * ((input.InstanceData1.x + input.InstanceData1.y) * -0.0078125 + windTimer);
-	float windAngleSin, windAngleCos;
-	sincos(windAngle, windAngleSin, windAngleCos);
+	float2 windDirRaw = WindVector.xy;
+	float windDirLen = length(windDirRaw);
+	float2 windDir = windDirLen > 1e-5 ? windDirRaw / windDirLen : float2(1, 0);
 
-	float windTmp3 = 0.2 * cos(Math::PI * windAngleCos);
-	float windTmp1 = sin(Math::PI * windAngleSin);
-	float windTmp2 = sin(Math::TAU * windAngleSin);
-	float windPower = WindVector.z * (((windTmp1 + windTmp2) * 0.3 + windTmp3) *
-										 (0.5 * (input.Color.w * input.Color.w)));
+	// Deliberately NOT transformed by World: World is set up camera/render-origin-relative
+	// (typical for a large open world, to avoid float precision loss far from the origin),
+	// so mul(World, ...) drifts every frame the camera moves -- confirmed in-game as wind
+	// speed that tracks player movement speed instead of real time. Raw InstanceData1.xy is
+	// stable across frames (matches vanilla's own approach); the tradeoff is a phase that
+	// isn't perfectly continuous across different instance/draw-call batches.
+	//
+	// This blade's own true position within the tuft, not just the tuft's single shared origin:
+	// every blade in a tuft used to sample the wind field (bend, traveling eddies, direction
+	// turbulence) at the exact same worldPositionXY (the instance's own InstanceData1.xy), which
+	// is a harmless approximation while the tuft's spread is small relative to the wind field's
+	// own scale (today's TUFT_RADIUS=32 vs. an 8192-unit field), but breaks down for any future
+	// wider tuft: blades meters apart would all read the wind at one single point, regardless of
+	// where they actually stand. Same rotate+scale math as GetMSPosition's own instancePosition
+	// (dot InstanceData2/3 against the scaled local vertex position) gives this blade's real
+	// offset from the tuft origin, in the same render-origin-relative space as InstanceData1.xy.
+	float3 scaledLocalPos = input.Position.xyz * (input.InstanceData4.yyy * ScaleMask.xyz + float3(1, 1, 1));
+	float2 instanceOffsetXY = float2(dot(input.InstanceData2.xyz, scaledLocalPos), dot(input.InstanceData3.xyz, scaledLocalPos));
+	float2 worldPositionXY = input.InstanceData1.xy + instanceOffsetXY;
 
-	return float3(WindVector.xy, 0) * windPower;
+	// Per-blade phase offset: every blade in a tuft currently shares the exact same
+	// worldPositionXY (the tuft's single InstanceData1.xy), so without this every blade in the
+	// tuft would sway and flutter in perfect lockstep. An earlier attempt derived this from the
+	// blade's own local vertex position (hashed/quantized) instead of baked mesh data, but each
+	// blade's baked-in rest-pose lean (generate_grass_tuft.py's CURVE_AMOUNT) drifts a blade's own
+	// root-to-tip position by more than the average spacing *between* different blades in the same
+	// tuft -- no quantization grid could separate different blades while still keeping one blade's
+	// own root and tip together, which tore blades into jagged shards. Vertex color's RGB channels
+	// are otherwise always baked flat white (see generate_grass_tuft.py) so they carry zero visual
+	// tint information today -- repurposed here to carry two true per-blade random values straight
+	// from Blender instead, constant across every vertex of one blade by construction. (The VS's
+	// `vsout.Color.xyz` forwards a hardcoded (1,1,1) instead of this raw input from here on, so the
+	// actual rendered tint is unaffected.)
+	// Flutter phase gets a full per-blade random offset -- it was never meant to read as a
+	// spatially coherent wave, just independent fast wobbling, unlike bend (see below), which now
+	// gets its own genuine traveling-wave coherence straight from WindFieldUpdateCS.hlsl's
+	// traveling-eddy forcing and needs no per-blade phase nudge of its own.
+	float flutterPhaseOffset = input.Color.g * Math::TAU;
+	// Only used by the no-WIND_FIELD fallback path below, which has no compute-shader-driven wave
+	// of its own to fall back on.
+	float fallbackPhaseOffset = (input.Color.r - 0.5) * Math::TAU;
+
+	// Hoisted above the branch below: both paths need this blade's height fraction (which chain
+	// node to sample, or which point along the plain arc formula), and the approximate blade
+	// height any sampled/computed offset needs to be measured against.
+	float t = saturate(input.Color.w);
+	// Deliberately 110 world units, matching the wind chain's own calibrated scale
+	// (CHAIN_APPROX_BLADE_HEIGHT in WindFieldUpdateCS.hlsl) -- this used to be a plain guess that
+	// was ~2.4x too tall relative to the mesh (measured off the borrowed reference NIF at ~46.4
+	// units), which caused an obvious "chewing gum" stretch once the mesh started sampling
+	// meaningfully different points along the chain per ring. Rather than shrink the chain to
+	// match a ~46-unit blade, generate_grass_tuft.py's blade size constants were scaled *up* by
+	// the same 110/46 ratio instead, so the custom grass is deliberately taller than the
+	// (unscaled) reference grass it replaces. Must match CHAIN_APPROX_BLADE_HEIGHT exactly.
+	const float kApproxBladeHeight = 44.6;
+
+#	ifdef WIND_FIELD
+	// Global prevailing wind direction: drifts toward a new random heading every couple of
+	// in-game hours instead of following the engine's own WindVector, which can sit at one fixed
+	// heading for a very long time depending on the current weather -- gusts varied locally, but
+	// the *prevailing* direction itself never actually changed. Tied to in-game time (not real
+	// time) so the interval stays consistent regardless of the game's time-scale setting.
+	// Continuously eased from the current target heading toward the next one across that same
+	// window (smoothstep, shortest angular path) rather than snapping instantly at each interval
+	// boundary -- real prevailing wind direction drifts, it doesn't teleport. Must match
+	// WindFieldUpdateCS.hlsl's identical derivation exactly (independently re-derived there rather
+	// than passed over, but from the same GameHoursPassed value both shaders already share).
+	const float kWindChangeIntervalHours = 2.0;
+	float windPeriodT = WindField::GameHoursPassed / kWindChangeIntervalHours;
+	uint windPeriodIndex = (uint)floor(windPeriodT);
+	float windPeriodFrac = windPeriodT - windPeriodIndex;
+	uint windHashA = Random::murmur3(uint3(windPeriodIndex, 0, 0), 0xA5A5A5A5u);
+	uint windHashB = Random::murmur3(uint3(windPeriodIndex + 1, 0, 0), 0xA5A5A5A5u);
+	float windAngleA = (windHashA / 4294967295.0) * Math::TAU;
+	float windAngleB = (windHashB / 4294967295.0) * Math::TAU;
+	float windAngleDelta = windAngleB - windAngleA;
+	windAngleDelta -= Math::TAU * round(windAngleDelta / Math::TAU);  // shortest path, not the long way around
+	float windRandomAngle = windAngleA + windAngleDelta * smoothstep(0.0, 1.0, windPeriodFrac);
+	windDir = float2(cos(windRandomAngle), sin(windRandomAngle));
+
+	// The raw wind force (not bend velocity -- see WindFieldUpdateCS.hlsl for why) driving tip flutter below.
+	float windForce = WindField::SampleFlutterEnergy(worldPositionXY);
+
+	// Local direction turbulence: real gusts don't all come from exactly the same heading -- an
+	// eddy or obstacle can send a pocket of air a noticeably different way, which is what actually
+	// reads as turbulence where it meets the prevailing wind. A separate noise field (different
+	// scale and seed from the strength/pace fields above, so direction turbulence isn't just a
+	// copy of strength turbulence) rotates the wind direction locally instead of leaving every
+	// blade on the map point exactly the same way. Kept separate from windDir (the prevailing
+	// direction the traveling eddies themselves march along in WindFieldUpdateCS.hlsl) so that
+	// axis stays consistent instead of getting distorted by the same local rotation.
+	const float kDirNoiseScale = 1.0 / 3000.0;
+	const float kDirAnimSpeed = 0.05;
+	const float kMaxDirOffset = 2.4;  // radians, deliberately overshot (~137 degrees) for calibration
+	float dirNoise = Random::perlinNoise(float3(worldPositionXY * kDirNoiseScale, WindField::Time * kDirAnimSpeed), 0x1234ABCDu);
+	float angleOffset = dirNoise * kMaxDirOffset;
+	float cosA = cos(angleOffset);
+	float sinA = sin(angleOffset);
+	float2 localWindDir = float2(windDir.x * cosA - windDir.y * sinA, windDir.x * sinA + windDir.y * cosA);
+
+	// This blade's actual chain shape (WindFieldUpdateCS.hlsl's CHAIN_SEGMENTS), sampled directly
+	// -- not a formula evaluated from one shared bend angle. A real connected chain, where each
+	// node has its own inertia and only loosely follows its neighbor, is what can show a genuine
+	// S while a gust is still propagating from root to tip; one scalar plugged into an arc formula
+	// (the old approach, kept below for the no-WIND_FIELD fallback, which has no compute-shader
+	// chain to sample) can only ever change how *fast* the curve turns, never which way.
+	float2 chainPos = WindField::SampleChainPosition(worldPositionXY, t);
+	float horizontalOffset = chainPos.x;
+	float verticalOffset = chainPos.y - t * kApproxBladeHeight;
+#	else
+	// Fallback when the Wind Field feature is unavailable: single clean sine instead of
+	// vanilla's nested sin(sin())/cos(cos()) flutter shape, which reads as jagged/mechanical
+	// at the amplitude needed for a visible traveling wave.
+	const float kWaveFrequency = 0.056;  // radians per unit (~4m wavelength)
+	const float kWaveSpeed = 0.4;        // radians per second, roughly matches vanilla's cadence
+	float phase = dot(worldPositionXY, windDir) * kWaveFrequency - windTimer * kWaveSpeed + fallbackPhaseOffset;
+	float bend = 0.5 + 0.5 * sin(phase);
+	float windForce = abs(cos(phase)) * kWaveSpeed;  // rate of change of bend, same role as the spring's velocity above
+	float2 localWindDir = windDir;  // no direction-turbulence data source in the fallback path
+
+	// Constant-curvature bend: treats the blade above this vertex as an arc of a circle (radius
+	// = height / bend angle) instead of shifting each vertex sideways independently -- no chain
+	// simulation exists in this fallback path, so this stays the old single-bend-angle arc.
+	const float kMaxBendAngle = 1.484;  // radians at full strength (target=1), ~85 degrees
+	float thetaMax = kMaxBendAngle * bend;
+	// A circular arc's height above the root is radius*sin(localTheta) -- positive for any angle
+	// under 180 degrees, but past that sin() goes negative and the tip curls back down *below*
+	// the root, i.e. into the ground. A real bent blade can't do that; once it would bend past
+	// flat, the ground itself stops it. Clamping the overall angle to 180 degrees keeps the whole
+	// arc's height non-negative everywhere along the blade, for any gust strength.
+	thetaMax = clamp(thetaMax, -Math::PI, Math::PI);
+	float thetaMaxSafe = abs(thetaMax) < 1e-3 ? (thetaMax >= 0.0 ? 1e-3 : -1e-3) : thetaMax;  // avoid a 0/0 at rest
+	float radius = kApproxBladeHeight / thetaMaxSafe;
+	float localTheta = thetaMaxSafe * t;
+	float horizontalOffset = radius * (1.0 - cos(localTheta));
+	float verticalOffset = radius * sin(localTheta) - t * kApproxBladeHeight;
+#	endif  // WIND_FIELD
+
+	// Tip flutter: a flexible rod under load doesn't just bend -- its higher-frequency modes get
+	// excited too, so the last few segments near the tip develop a fast secondary wobble the rest
+	// of the blade doesn't share. Weighted far more steeply toward the tip than the primary bend
+	// (pow 6 vs squared) so it's invisible except in the last ~20% of the blade, and runs on the
+	// engine's own fast clock rather than our slow gust field. Driven by windForce (how hard the
+	// blade is being actively pushed right now), not by bend (how far it happens to be displaced)
+	// -- a blade resting at a strong, steady bend should go quiet, while one actively snapping
+	// into or out of a gust should flutter, regardless of its current displacement.
+	const float kFlutterSpeed = 30.0;        // radians per second -- much faster than any gust cycle
+	const float kFlutterSpatialFreq = 0.22;  // radians per unit, so neighboring tufts aren't in lockstep
+	// Radians per unit of Color.w: without this, every vertex in the tip zone shares the same
+	// phase and the whole tip just swings as one rigid piece. Adding a per-height term instead
+	// staggers neighboring segments out of phase with each other, so the tip's silhouette itself
+	// ripples into several small bends (like a whip's higher vibration modes) instead of tracing
+	// one smooth curve.
+	const float kFlutterHeightFreq = 40.0;
+	const float kFlutterAmplitude = 2.0;    // world units, at full force and full tip weight
+	const float kFlutterForceScale = 0.10;  // normalizes the spring's raw velocity units into roughly 0..1
+	float tipWeight = pow(t, 6.0);
+	float windForceNorm = saturate(windForce * kFlutterForceScale);
+	float flutterPhase = windTimer * kFlutterSpeed + dot(worldPositionXY, windDir) * kFlutterSpatialFreq + t * kFlutterHeightFreq + flutterPhaseOffset;
+	float2 flutterDir = float2(-localWindDir.y, localWindDir.x);  // perpendicular to this blade's own local lean, for a less linear wobble
+	float flutterPower = kFlutterAmplitude * tipWeight * windForceNorm * sin(flutterPhase);
+
+	float2 horizontalDelta = localWindDir * horizontalOffset + flutterDir * flutterPower;
+	return float3(horizontalDelta, verticalOffset);
 }
 
 #	ifdef GRASS_LIGHTING
@@ -176,8 +337,15 @@ VS_OUTPUT main(VS_INPUT input)
 
 	float distanceFade = 1 - saturate((length(projSpacePosition.xyz) - AlphaParam1) / AlphaParam2);
 
-	// Note: input.Color.w is used for wind speed
-	vsout.Color.xyz = input.Color.xyz;
+	// Note: input.Color.w is used for wind speed, input.Color.xy for the per-blade wind phase
+	// offset (see CalculateWindDisplacement) -- neither is a tint, so forward a flat white
+	// instead of the raw input here (matches the mesh's actual baked tint, which was always
+	// flat white before those channels were repurposed).
+	// Note: input.Color.w is used for wind speed, input.Color.xy for the per-blade wind phase
+	// offset (see CalculateWindDisplacement) -- neither is a tint, so forward a flat white
+	// instead of the raw input here (matches the mesh's actual baked tint, which was always
+	// flat white before those channels were repurposed).
+	vsout.Color.xyz = float3(1.0, 1.0, 1.0);
 	vsout.Color.w = distanceFade * perInstanceFade;
 	vsout.VertexMult = input.InstanceData1.w;
 
@@ -230,20 +398,22 @@ VS_OUTPUT main(VS_INPUT input)
 
 	float3 instanceNormal = float3(input.InstanceData2.z, input.InstanceData3.zw);
 	float dirLightAngle = dot(DirLightDirection.xyz, instanceNormal);
-	float3 diffuseMultiplier = input.InstanceData1.www * input.Color.xyz;
+	// input.Color.xy now carries the per-blade wind phase offset, not a tint -- flat white here
+	// matches the mesh's actual baked tint from before those channels were repurposed.
+	float3 diffuseMultiplier = input.InstanceData1.www * float3(1.0, 1.0, 1.0);
 
 	float perInstanceFade = dot(cb8[(asuint(cb7[0].x) >> 2)].xyzw, Math::IdentityMatrix[(asint(cb7[0].x) & 3)].xyzw);
 
 	float distanceFade = 1 - saturate((length(projSpacePosition.xyz) - AlphaParam1) / AlphaParam2);
 
-	vsout.Color.xyz = input.Color.xyz;
+	vsout.Color.xyz = float3(1.0, 1.0, 1.0);
 	vsout.Color.w = distanceFade * perInstanceFade;
 	vsout.VertexMult = input.InstanceData1.w;
 
 	vsout.TexCoord.xy = input.TexCoord.xy;
 	vsout.TexCoord.z = FogNearColor.w;
 
-	vsout.AmbientColor.xyz = input.InstanceData1.www * (AmbientColor.xyz * input.Color.xyz);
+	vsout.AmbientColor.xyz = input.InstanceData1.www * AmbientColor.xyz;
 	vsout.AmbientColor.w = ShadowClampValue;
 
 	vsout.ViewSpacePosition = mul(WorldView, msPosition).xyz;
